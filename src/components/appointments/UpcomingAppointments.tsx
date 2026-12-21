@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { memo, useCallback, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   fetchAppointments,
@@ -23,7 +23,7 @@ interface CancelMutationContext {
   previousAppointments: Appointment[] | undefined;
 }
 
-export default function UpcomingAppointments() {
+export function UpcomingAppointments() {
   const { publicKey } = useWalletStore();
   const queryClient = useQueryClient();
   const { toast } = useToast();
@@ -93,6 +93,9 @@ export default function UpcomingAppointments() {
   const canceled = appointments?.filter((a) => a.status === 'cancelled') ?? [];
 
   const visibleAppointments = activeTab === 'upcoming' ? upcoming : canceled;
+  const requestCancel = useCallback((appointment: Appointment) => {
+    setAppointmentToCancel(appointment);
+  }, []);
 
   if (isLoading) return <div className="animate-pulse h-24 rounded-xl bg-surface-card" />;
 
@@ -208,7 +211,7 @@ export default function UpcomingAppointments() {
                   )}
                 {activeTab === 'upcoming' && (
                   <button
-                    onClick={() => setAppointmentToCancel(appt)}
+                    onClick={() => requestCancel(appt)}
                     disabled={cancelMutation.isPending}
                     className="text-xs text-red-500 hover:text-red-700 disabled:opacity-50"
                   >
@@ -278,3 +281,5 @@ export default function UpcomingAppointments() {
     </div>
   );
 }
+
+export default memo(UpcomingAppointments);

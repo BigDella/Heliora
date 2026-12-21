@@ -15,7 +15,7 @@ const config: Config = {
     // @scure/bip39 and @noble/hashes ship ESM only; compile them to CommonJS for Jest.
     '^.+\\.js$': ['ts-jest', { tsconfig: { allowJs: true } }],
   },
-  transformIgnorePatterns: ['/node_modules/(?!(@scure|@noble)/)'],
+  transformIgnorePatterns: ['/node_modules/(?!(@scure|@noble|msw|@mswjs)/)'],
   moduleNameMapper: {
     '^@/lib/cryptoWorkerApi$': '<rootDir>/src/__mocks__/cryptoWorkerApi.ts',
     '^@/(.*)$': '<rootDir>/src/$1',

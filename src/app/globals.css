@@ -2,6 +2,20 @@
 @tailwind components;
 @tailwind utilities;
 
+.skip-link {
+  position: fixed;
+  top: 0.5rem;
+  left: 0.5rem;
+  z-index: 100;
+  transform: translateY(-200%);
+  border-radius: 0.375rem;
+  background: var(--green);
+  color: #030d09;
+  padding: 0.625rem 1rem;
+  font-weight: 700;
+}
+.skip-link:focus { transform: translateY(0); outline: 3px solid #fff; outline-offset: 2px; }
+
 /* ─── Design tokens ─────────────────────────────────────────────── */
 :root {
   --green: #00c896;
