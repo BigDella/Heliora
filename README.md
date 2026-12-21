@@ -72,6 +72,11 @@ Copy `.env.example` to `.env.local` before running the app. Each variable is des
 | `NEXT_PUBLIC_AUTH_SIGNING_KEY` | For login | — | Backend SEP-10 signing key; challenges not signed by it are rejected before the wallet signs. Also verifies anti-phishing shield attestations. |
 | `NEXT_PUBLIC_AUTH_HOME_DOMAIN` | No | API host | Home domain the backend puts in SEP-10 challenges. |
 | `NEXT_PUBLIC_OFFICIAL_DOMAINS` | Recommended in production | — | Comma-separated hostnames of the genuine frontend (e.g. `app.heliora.io`). The login page warns on any other hostname or without HTTPS. |
+| `NEXT_PUBLIC_SENTRY_DSN` | For monitoring | — | Sentry DSN. Sentry is disabled when unset or outside production. |
+| `NEXT_PUBLIC_SENTRY_TRACES_SAMPLE_RATE` | No | `0.1` (prod) | Base performance-tracing sample rate (0–1). |
+| `NEXT_PUBLIC_SENTRY_STELLAR_TRACES_SAMPLE_RATE` | No | `0.5` (prod) | Sample rate for Stellar/Soroban transaction lifecycle traces. |
+| `NEXT_PUBLIC_SENTRY_REPLAY_SESSION_SAMPLE_RATE` | No | `0.1` | Session replay sample rate (replays mask all text and inputs). |
+| `NEXT_PUBLIC_ACCESS_CONTROL_CONTRACT_ID` | For admin approvals | — | Access control contract. The admin verification queue signs `grant_role` on it. |
 
 ### How to obtain each value
 
@@ -94,6 +99,9 @@ Full API reference documenting all endpoints, request/response shapes, and authe
 
 📄 [`docs/api.md`](./docs/api.md)
 
+Clinical safety, openFDA integration, override audit, and emergency escalation:
+📄 [`docs/clinical-safety.md`](./docs/clinical-safety.md)
+
 ### Quick Overview
 
 | Endpoint Group | Base Path | Auth |
@@ -103,6 +111,22 @@ Full API reference documenting all endpoints, request/response shapes, and authe
 | Appointments | `/appointments` | Public key |
 | Hospital Management | `/hospital` | Role: HOSPITAL |
 | Users | `/users` | Public key |
+
+## Zero-Knowledge Circuits
+
+Circuit parameters, security bounds and trusted setup steps: 📄 [`docs/zk-circuits.md`](./docs/zk-circuits.md)
+
+## Cryptography & Threat Model
+
+Cipher suites (AES-GCM, ML-KEM-768 hybrid KEM, Ed25519, ML-DSA, Poseidon), key management, STRIDE threat model and known gaps: 📄 [`docs/cryptography.md`](./docs/cryptography.md). See also [`SECURITY.md`](./SECURITY.md).
+
+## Telemedicine & WebRTC Architecture
+
+Signaling/ICE sequence, dual-consent transcription, adaptive bitrate, background blur, noise cancellation, firewall ports, and troubleshooting: 📄 [`docs/telemedicine-architecture.md`](./docs/telemedicine-architecture.md)
+
+## Offline-First Architecture
+
+Clinical outbox state machine, IndexedDB stores/migrations, and background sync fallbacks: 📄 [`docs/offline-architecture.md`](./docs/offline-architecture.md)
 
 ## Switching to Mainnet
 
@@ -130,3 +154,6 @@ NEXT_PUBLIC_API_URL=https://api.heliora.io/v1
 ## License
 
 This project is licensed under the MIT License - see the [License](License) file for details.
+## Security
+
+Review the [Security Policy](./SECURITY.md) and [Security Response and Threat Model](./docs/security-policy.md) before reporting vulnerabilities or conducting security research.

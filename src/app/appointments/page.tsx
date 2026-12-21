@@ -13,11 +13,26 @@ import UpcomingAppointments from '@/components/appointments/UpcomingAppointments
 import EligibilityProofs from '@/components/appointments/EligibilityProofs';
 import IntakeQuestionnaire from '@/components/appointments/IntakeQuestionnaire';
 import { CancellationPolicyMatrix } from '@/components/appointments/CancellationPolicy';
-import { createAppointment, fetchSubsidyTier } from '@/services/api.service';
+import { fetchSubsidyTier } from '@/services/api.service';
+import {
+  DuplicateAppointmentSubmissionError,
+  isSlotTakenError,
+  submitAppointmentIdempotently,
+  type IdempotentPaymentStep,
+} from '@/services/appointmentMutations';
+import { emitAppEvent } from '@/lib/appEvents';
 import FeeInvoice from '@/components/appointments/FeeInvoice';
 import { computeFeeInvoice } from '@/lib/feeSubsidy';
 import { useWalletStore } from '@/store/useWalletStore';
-import { STELLAR_CONFIG, type StrictReceivePathQuote } from '@/lib/stellar';
+import {
+  STELLAR_CONFIG,
+  createFederationMemo,
+  findTransactionByIdempotencyMemo,
+  resolveWalletAddress,
+  type IdempotencyHorizonServer,
+  type StrictReceivePathQuote,
+} from '@/lib/stellar';
+import FederationHint, { useFederatedResolution } from '@/components/contacts/FederationHint';
 import PathPaymentSelector from '@/components/appointments/PathPaymentSelector';
 import { withVideoRoom } from '@/lib/video';
 import type {
@@ -29,7 +44,6 @@ import type {
   EligibilityProofToken,
   EncryptedIntakePayload,
 } from '@/types';
-import { TransactionBuilder, Networks, Operation, Asset } from '@stellar/stellar-sdk';
 
 type Step = 'search' | 'slots' | 'intake' | 'form' | 'confirmed';
 
@@ -37,6 +51,8 @@ function BookingFlow() {
   const { publicKey } = useWalletStore();
   const [step, setStep] = useState<Step>('search');
   const [doctor, setDoctor] = useState<Doctor | null>(null);
+  const [providerInput, setProviderInput] = useState('');
+  const providerResolution = useFederatedResolution(providerInput);
   const [slot, setSlot] = useState<TimeSlot | null>(null);
   const [recurringPlan, setRecurringPlan] = useState<RecurringAppointmentPlan | null>(null);
   const [eligibilityProofs, setEligibilityProofs] = useState<EligibilityProofToken[]>([]);
@@ -75,12 +91,15 @@ function BookingFlow() {
     !!slot &&
     !!encryptedIntake &&
     (!recurringPlan || recurringPlan.allAvailable) &&
+    !!providerInput.trim() &&
+    !providerResolution.error &&
     (form.paymentMethod !== 'anchor' || isQuoteActive(quote));
 
   const bookMutation = useMutation({
     mutationFn: async () => {
       if (!doctor || !slot || !publicKey) throw new Error('Missing data');
       if (!encryptedIntake) throw new Error('Medical intake questionnaire must be completed before booking.');
+      const provider = await resolveWalletAddress(providerInput || doctor.address);
       if (recurringPlan && !recurringPlan.allAvailable) {
         throw new Error('One or more recurring slots are unavailable. Please select another starting slot.');
       }
@@ -94,71 +113,109 @@ function BookingFlow() {
         .catch(() => subsidy);
       const fee = computeFeeInvoice(listFee, freshSubsidy).patientPays;
 
-      if (form.paymentMethod === 'stellar' && window.freighter && fee > 0) {
-        const server = new (await import('@stellar/stellar-sdk')).Horizon.Server(
-          STELLAR_CONFIG.horizonUrl ?? 'https://horizon-testnet.stellar.org',
-        );
-        const account = await server.loadAccount(publicKey);
-        const paymentOp = pathPaymentQuote
-          ? Operation.pathPaymentStrictReceive({
-              sendAsset: pathPaymentQuote.sourceAsset,
-              sendMax: pathPaymentQuote.sendMax,
-              destination: doctor.address,
-              destAsset: pathPaymentQuote.destAsset,
-              destAmount: String(fee),
-              path: pathPaymentQuote.path,
-            })
-          : Operation.payment({
-              destination: doctor.address,
-              asset: Asset.native(),
-              amount: String(fee),
-            });
+      const federationMemo = createFederationMemo(provider);
+      const payment: IdempotentPaymentStep | undefined =
+        form.paymentMethod === 'stellar' && window.freighter && fee > 0
+          ? {
+              // A provider that requires a federation memo keeps it; the payment is then
+              // deduplicated by the backend's Idempotency-Key only.
+              findExisting: async (idempotencyKey) => {
+                if (federationMemo) return null;
+                const { Horizon } = await import('@stellar/stellar-sdk');
+                const server = new Horizon.Server(
+                  STELLAR_CONFIG.horizonUrl ?? 'https://horizon-testnet.stellar.org',
+                );
+                return findTransactionByIdempotencyMemo(
+                  server as unknown as IdempotencyHorizonServer,
+                  publicKey,
+                  idempotencyKey,
+                );
+              },
+              pay: async (idempotencyMemo) => {
+                const { Asset, Horizon, Networks, Operation, TransactionBuilder } = await import('@stellar/stellar-sdk');
+                const networkPassphrase =
+                  STELLAR_CONFIG.network === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET;
+                const server = new Horizon.Server(
+                  STELLAR_CONFIG.horizonUrl ?? 'https://horizon-testnet.stellar.org',
+                );
+                const account = await server.loadAccount(publicKey);
+                const paymentOp = pathPaymentQuote
+                  ? Operation.pathPaymentStrictReceive({
+                      sendAsset: pathPaymentQuote.sourceAsset,
+                      sendMax: pathPaymentQuote.sendMax,
+                      destination: provider.publicKey,
+                      destAsset: pathPaymentQuote.destAsset,
+                      destAmount: String(fee),
+                      path: pathPaymentQuote.path,
+                    })
+                  : Operation.payment({
+                      destination: provider.publicKey,
+                      asset: Asset.native(),
+                      amount: String(fee),
+                    });
 
-        const tx = new TransactionBuilder(account, {
-          fee: '100',
-          networkPassphrase:
-            STELLAR_CONFIG.network === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET,
-        })
-          .addOperation(paymentOp)
-          .setTimeout(30)
-          .build();
+                const builtTx = new TransactionBuilder(account, { fee: '100', networkPassphrase })
+                  .addOperation(paymentOp)
+                  .addMemo(federationMemo ?? idempotencyMemo)
+                  .setTimeout(30)
+                  .build();
 
-        const signed = await window.freighter.signTransaction(tx.toXDR(), {
-          networkPassphrase:
-            STELLAR_CONFIG.network === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET,
-        });
-        const server2 = new (await import('@stellar/stellar-sdk')).Horizon.Server(
-          STELLAR_CONFIG.horizonUrl ?? 'https://horizon-testnet.stellar.org',
-        );
-        await server2.submitTransaction(
-          (await import('@stellar/stellar-sdk')).TransactionBuilder.fromXDR(
-            signed,
-            STELLAR_CONFIG.network === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET,
-          ),
-        );
-      }
+                const signed = await window.freighter!.signTransaction(builtTx.toXDR(), {
+                  networkPassphrase,
+                });
+                const result = await server.submitTransaction(
+                  TransactionBuilder.fromXDR(signed, networkPassphrase),
+                );
+                return result.hash;
+              },
+            }
+          : undefined;
 
-      return createAppointment({
-        doctorId: doctor.id,
-        doctorName: doctor.name,
-        patientAddress: publicKey,
-        datetime: slot.datetime,
-        type: form.type,
-        notes: form.notes,
-        fee,
-        isRecurring: !!recurringPlan,
-        recurrenceRule: recurringPlan?.rrule,
-        recurringPlan: recurringPlan ?? undefined,
-        bundleTotal: recurringPlan?.finalBundleFee,
-        intakeQuestionnaire: encryptedIntake,
-        intakeSummary: encryptedIntake.previewSummary,
-        ...(form.paymentMethod === 'anchor' && quote ? { quoteId: quote.id } : {}),
+      const { appointment } = await submitAppointmentIdempotently({
+        identity: { patientKey: publicKey, slotId: slot.id, date: slot.datetime },
+        payment,
+        payload: {
+          doctorId: doctor.id,
+          doctorName: doctor.name,
+          patientAddress: publicKey,
+          datetime: slot.datetime,
+          type: form.type,
+          notes: form.notes,
+          fee,
+          isRecurring: !!recurringPlan,
+          recurrenceRule: recurringPlan?.rrule,
+          recurringPlan: recurringPlan ?? undefined,
+          bundleTotal: recurringPlan?.finalBundleFee,
+          intakeQuestionnaire: encryptedIntake,
+          intakeSummary: encryptedIntake.previewSummary,
+          ...(form.paymentMethod === 'anchor' && quote ? { quoteId: quote.id } : {}),
+        },
       });
+      return appointment;
     },
     onSuccess: (appt) => {
+      emitAppEvent('appointment:booked', { appointmentId: appt.id, doctorName: appt.doctorName, datetime: appt.datetime });
       setQuote(null);
       setConfirmed(withVideoRoom(appt));
       setStep('confirmed');
+    },
+    onError: async (error) => {
+      if (error instanceof DuplicateAppointmentSubmissionError && error.existing) {
+        // A retry after a dropped connection: the first submission already booked it.
+        setQuote(null);
+        setConfirmed(withVideoRoom(error.existing));
+        setStep('confirmed');
+        return;
+      }
+      if (!doctor || !isSlotTakenError(error)) return;
+      setSlot(null);
+      setRecurringPlan(null);
+      setSlotError('That time was just booked. The available slots have been refreshed; please choose another time.');
+      await queryClient.invalidateQueries({
+        queryKey: ['slots', doctor.id],
+        refetchType: 'all',
+      });
+      setStep('slots');
     },
   });
 
@@ -221,6 +278,7 @@ function BookingFlow() {
         <DoctorSearch
           onSelect={(d) => {
             setDoctor(d);
+            setProviderInput(d.address);
             setStep('slots');
           }}
         />
@@ -232,6 +290,7 @@ function BookingFlow() {
           <p className="font-semibold text-slate-900 mb-4">Dr. {doctor.name} — {doctor.specialty}</p>
           <SlotPicker
             doctorId={doctor.id}
+            doctorTimeZone={doctor.timezone}
             selected={slot}
             onSelect={(s) => { setSlot(s); setSlotError(''); }}
             recurringPlan={recurringPlan}
@@ -258,7 +317,7 @@ function BookingFlow() {
           </button>
           <IntakeQuestionnaire
             doctorName={doctor.name}
-            doctorAddress={doctor.address}
+            doctorAddress={providerResolution.resolution?.publicKey ?? providerInput}
             onComplete={handleIntakeComplete}
             onCancel={() => setStep('slots')}
           />
@@ -286,6 +345,21 @@ function BookingFlow() {
               {submitAttempted && !doctor && (
                 <p role="alert" className="mt-1 text-xs text-red-600">A doctor selection is required.</p>
               )}
+            </div>
+
+            <div>
+              <label htmlFor="provider-address" className="block text-xs font-medium text-slate-600 mb-1">
+                Provider Stellar address
+              </label>
+              <input
+                id="provider-address"
+                value={providerInput}
+                onChange={(e) => setProviderInput(e.target.value)}
+                placeholder="G… or name*domain"
+                spellCheck={false}
+                className="w-full rounded-md border border-border bg-surface-inset px-3 py-2 font-mono text-xs text-text-1 focus:outline-none focus:ring-2 focus:ring-border-focus"
+              />
+              <FederationHint value={providerInput} />
             </div>
 
             {/* Slot field — read-only, shown as confirmation */}
@@ -434,7 +508,9 @@ function BookingFlow() {
             </div>
 
             {bookMutation.isError && (
-              <p role="alert" className="text-xs text-red-600">Booking failed. Please try again.</p>
+              <p role="alert" className="text-xs text-red-600">
+                {bookMutation.error instanceof Error ? bookMutation.error.message : 'Booking failed. Please try again.'}
+              </p>
             )}
 
             <button

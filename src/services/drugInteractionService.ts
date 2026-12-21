@@ -12,6 +12,52 @@ interface DrugInteractionRule {
   recommendation: string;
 }
 
+export interface PediatricDoseAssessment {
+  doseMgPerKg: number;
+  minimumDoseMg: number;
+  maximumDoseMg: number;
+  minimumMgPerKg: number;
+  maximumMgPerKg: number;
+  status: 'below' | 'within' | 'above';
+}
+
+/** Compares a per-administration dose against a clinician-verified mg/kg window. */
+export function assessPediatricDose(params: {
+  doseMg: number;
+  weightKg: number;
+  minimumMgPerKg: number;
+  maximumMgPerKg: number;
+}): PediatricDoseAssessment | null {
+  const { doseMg, weightKg, minimumMgPerKg, maximumMgPerKg } = params;
+  if (
+    !Number.isFinite(doseMg) ||
+    doseMg <= 0 ||
+    !Number.isFinite(weightKg) ||
+    weightKg <= 0 ||
+    !Number.isFinite(minimumMgPerKg) ||
+    minimumMgPerKg < 0 ||
+    !Number.isFinite(maximumMgPerKg) ||
+    maximumMgPerKg <= minimumMgPerKg
+  ) {
+    return null;
+  }
+
+  const doseMgPerKg = doseMg / weightKg;
+  return {
+    doseMgPerKg,
+    minimumDoseMg: minimumMgPerKg * weightKg,
+    maximumDoseMg: maximumMgPerKg * weightKg,
+    minimumMgPerKg,
+    maximumMgPerKg,
+    status:
+      doseMgPerKg < minimumMgPerKg
+        ? 'below'
+        : doseMgPerKg > maximumMgPerKg
+          ? 'above'
+          : 'within',
+  };
+}
+
 const DRUG_INTERACTION_RULES: DrugInteractionRule[] = [
   {
     drugA: ['warfarin', 'coumadin', 'jantoven'],
@@ -126,23 +172,174 @@ const ALLERGY_RULES: AllergyRule[] = [
     title: 'Severe Opioid Reaction Risk',
     description: 'Patient has documented Opioid hypersensitivity. High risk of severe respiratory depression or allergic shock.',
   },
+  {
+    allergen: ['cephalosporin', 'cephalosporins', 'cephalexin', 'ceftriaxone', 'cefuroxime', 'cefdinir'],
+    conflictingDrugs: ['cephalexin', 'keflex', 'ceftriaxone', 'rocephin', 'cefuroxime', 'cefdinir', 'cefazolin', 'cefadroxil', 'ceftazidime'],
+    severity: 'severe',
+    title: 'Severe Cephalosporin Hypersensitivity',
+    description: 'Patient has a documented Cephalosporin allergy. Proposed beta-lactam antibiotic carries high risk of IgE-mediated hypersensitivity or anaphylaxis.',
+  },
+  {
+    allergen: ['macrolide', 'macrolides', 'erythromycin', 'azithromycin', 'clarithromycin'],
+    conflictingDrugs: ['erythromycin', 'azithromycin', 'zithromax', 'zpak', 'clarithromycin', 'biaxin'],
+    severity: 'severe',
+    title: 'Severe Macrolide Antibiotic Allergy',
+    description: 'Patient has a documented Macrolide allergy. Proposed macrolide antibiotic may trigger severe allergic reaction.',
+  },
+  {
+    allergen: ['tetracycline', 'tetracyclines', 'doxycycline', 'minocycline'],
+    conflictingDrugs: ['tetracycline', 'doxycycline', 'minocycline', 'vibramycin'],
+    severity: 'severe',
+    title: 'Severe Tetracycline Class Allergy',
+    description: 'Patient has a documented Tetracycline class allergy. Proposed agent shares class-wide cross-reactivity.',
+  },
+  {
+    allergen: ['fluoroquinolone', 'fluoroquinolones', 'ciprofloxacin', 'levofloxacin'],
+    conflictingDrugs: ['ciprofloxacin', 'cipro', 'levofloxacin', 'levaquin', 'moxifloxacin', 'ofloxacin'],
+    severity: 'severe',
+    title: 'Severe Fluoroquinolone Hypersensitivity',
+    description: 'Patient has a documented Fluoroquinolone allergy. High risk of severe systemic hypersensitivity.',
+  },
+  {
+    allergen: ['ace inhibitor', 'ace inhibitors', 'lisinopril', 'enalapril', 'ramipril'],
+    conflictingDrugs: ['lisinopril', 'enalapril', 'ramipril', 'benazepril', 'captopril', 'quinapril'],
+    severity: 'severe',
+    title: 'Severe ACE Inhibitor Angioedema Risk',
+    description: 'Patient has a documented ACE inhibitor allergy/angioedema history. Re-exposure carries life-threatening airway angioedema risk.',
+  },
 ];
 
+/** Minimum number of characters required for a clinical override reason. */
+export const MIN_OVERRIDE_REASON_LENGTH = 10;
+
+const MIN_PREFIX_MATCH_LEN = 4;
+
+const CLINICAL_STOP_WORDS = new Set([
+  'allergy',
+  'allergies',
+  'allergic',
+  'severe',
+  'mild',
+  'moderate',
+  'reaction',
+  'history',
+  'intolerance',
+  'hypersensitivity',
+  'anaphylaxis',
+  'drug',
+  'drugs',
+  'medication',
+  'medications',
+  'rash',
+  'hives',
+  'take',
+  'oral',
+  'orally',
+  'daily',
+  'twice',
+  'once',
+  'tablet',
+  'tablets',
+  'capsule',
+  'capsules',
+  'with',
+  'food',
+  'days',
+  'hours',
+  'every',
+  'needed',
+  'pain',
+  'from',
+  'that',
+  'this',
+]);
+
 function normalizeText(text: string): string {
-  return text.toLowerCase().replace(/[^a-z0-9\s]/g, ' ');
+  return text.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-function containsAnyWord(haystack: string, keywords: string[]): boolean {
-  const words = normalizeText(haystack).split(/\s+/).filter(Boolean);
-  return keywords.some((kw) => {
-    const kwNorm = normalizeText(kw).trim();
-    if (words.includes(kwNorm)) return true;
-    return words.some((w) => w.startsWith(kwNorm) || kwNorm.startsWith(w));
-  });
+function tokenizeNormalized(normalized: string): string[] {
+  if (!normalized) return [];
+  return normalized.split(' ').filter(Boolean);
 }
 
 /**
- * Automatically cross-checks proposed prescription against active medications and documented patient allergies.
+ * Matches a list of normalized clinical keywords against pre-tokenized text.
+ * Uses O(1) Set lookup for exact tokens and restricts prefix matching to tokens >= 4 chars
+ * to prevent short-word false positives (e.g. "a" matching "amoxicillin").
+ */
+function matchesKeywords(
+  normalizedText: string,
+  tokens: readonly string[],
+  tokenSet: ReadonlySet<string>,
+  keywords: readonly string[],
+): boolean {
+  for (const kw of keywords) {
+    const kwNorm = normalizeText(kw);
+    if (!kwNorm) continue;
+    if (kwNorm.includes(' ')) {
+      if (normalizedText.includes(kwNorm)) return true;
+      continue;
+    }
+    if (tokenSet.has(kwNorm)) return true;
+    if (kwNorm.length >= MIN_PREFIX_MATCH_LEN) {
+      for (const word of tokens) {
+        if (
+          word.length >= MIN_PREFIX_MATCH_LEN &&
+          (word.startsWith(kwNorm) || kwNorm.startsWith(word))
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function extractClinicalTokens(normalized: string): string[] {
+  return tokenizeNormalized(normalized).filter(
+    (token) =>
+      token.length >= MIN_PREFIX_MATCH_LEN &&
+      !/^\d+(?:mg|mcg|ml|g)?$/.test(token) &&
+      !CLINICAL_STOP_WORDS.has(token),
+  );
+}
+
+/** Returns true if the medication check found at least one severe allergy conflict. */
+export function hasSevereAllergyConflict(
+  result: MedicationCheckResult | null | undefined,
+): boolean {
+  if (!result) return false;
+  return result.conflicts.some(
+    (conflict) => conflict.type === 'allergy_conflict' && conflict.severity === 'severe',
+  );
+}
+
+/** Validates the mandatory clinician override reason for severe allergies or contraindications. */
+export function validateOverrideReason(reason: string): { valid: boolean; error: string | null } {
+  const trimmed = reason.trim();
+  if (!trimmed) {
+    return {
+      valid: false,
+      error: 'Override Reason is required to prescribe despite a severe allergy or contraindication.',
+    };
+  }
+  if (trimmed.length < MIN_OVERRIDE_REASON_LENGTH) {
+    return {
+      valid: false,
+      error: `Override Reason must be at least ${MIN_OVERRIDE_REASON_LENGTH} characters (currently ${trimmed.length}).`,
+    };
+  }
+  return { valid: true, error: null };
+}
+
+/**
+ * Cross-references a proposed prescription against active medications and documented patient allergies.
+ *
+ * Complexity:
+ * - Time Complexity: O(P + A * R_a + M * R_d) where P = prescription tokens, A = allergies,
+ *   M = active meds, and R_a / R_d are bounded constant rule sets (effectively O(P + A + M)).
+ * - Space Complexity: O(P + C) where C is the number of detected unique conflicts.
  */
 export async function checkMedicationInteractions(params: {
   proposedPrescription: string;
@@ -159,18 +356,42 @@ export async function checkMedicationInteractions(params: {
     };
   }
 
-  const conflicts: MedicationConflict[] = [];
+  const rxNorm = normalizeText(proposedPrescription);
+  const rxTokens = tokenizeNormalized(rxNorm);
+  const rxTokenSet = new Set(rxTokens);
+  const rxClinicalTokens = extractClinicalTokens(rxNorm);
+  const rxClinicalTokenSet = new Set(rxClinicalTokens);
 
-  // 1. Check Drug-Allergy conflicts
+  const conflicts: MedicationConflict[] = [];
+  const seenKeys = new Set<string>();
+  let sequence = 0;
+
+  const pushUnique = (conflict: Omit<MedicationConflict, 'id'>, dedupeKey: string) => {
+    if (seenKeys.has(dedupeKey)) return;
+    seenKeys.add(dedupeKey);
+    sequence += 1;
+    conflicts.push({
+      ...conflict,
+      id: `${conflict.type}-${sequence}-${dedupeKey}`,
+    });
+  };
+
+  // 1. Check Drug-Allergy conflicts (class cross-reactivity rules + direct allergen match)
   for (const allergy of allergies) {
     if (!allergy || !allergy.trim()) continue;
+    const allergyNorm = normalizeText(allergy);
+    const allergyTokens = tokenizeNormalized(allergyNorm);
+    const allergyTokenSet = new Set(allergyTokens);
+    let matchedByRule = false;
+
     for (const rule of ALLERGY_RULES) {
-      const allergyMatches = containsAnyWord(allergy, rule.allergen);
-      if (allergyMatches) {
-        const drugMatches = containsAnyWord(proposedPrescription, rule.conflictingDrugs);
-        if (drugMatches) {
-          conflicts.push({
-            id: `allergy-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+      if (
+        matchesKeywords(allergyNorm, allergyTokens, allergyTokenSet, rule.allergen) &&
+        matchesKeywords(rxNorm, rxTokens, rxTokenSet, rule.conflictingDrugs)
+      ) {
+        matchedByRule = true;
+        pushUnique(
+          {
             type: 'allergy_conflict',
             severity: rule.severity,
             drug: proposedPrescription,
@@ -178,8 +399,34 @@ export async function checkMedicationInteractions(params: {
             title: rule.title,
             description: rule.description,
             recommendation: 'Select an alternative medication class with no cross-reactivity.',
-          });
-        }
+          },
+          `allergy-rule:${rule.title}`,
+        );
+      }
+    }
+
+    // Direct token cross-reference catches patient-specific drug allergies outside hardcoded classes.
+    if (!matchedByRule) {
+      const allergyClinicalTokens = extractClinicalTokens(allergyNorm);
+      const directHit = allergyClinicalTokens.some(
+        (token) =>
+          rxClinicalTokenSet.has(token) ||
+          rxClinicalTokens.some((rxTok) => rxTok.startsWith(token) || token.startsWith(rxTok)),
+      );
+      if (directHit) {
+        pushUnique(
+          {
+            type: 'allergy_conflict',
+            severity: 'severe',
+            drug: proposedPrescription,
+            conflictingWith: allergy,
+            title: 'Direct Patient Allergy Contraindication',
+            description: `Patient has a documented allergy to ${allergy.trim()}. Proposed prescription directly matches this allergen.`,
+            recommendation:
+              'Avoid prescribing this agent. Select an alternative medication or document a mandatory clinical override reason.',
+          },
+          `allergy-direct:${allergyNorm}`,
+        );
       }
     }
   }
@@ -187,26 +434,31 @@ export async function checkMedicationInteractions(params: {
   // 2. Check Drug-Drug interaction conflicts with active medications
   for (const activeMed of activeMedications) {
     if (!activeMed || !activeMed.trim()) continue;
+    const medNorm = normalizeText(activeMed);
+    const medTokens = tokenizeNormalized(medNorm);
+    const medTokenSet = new Set(medTokens);
 
     for (const rule of DRUG_INTERACTION_RULES) {
       const matchA =
-        containsAnyWord(proposedPrescription, rule.drugA) &&
-        containsAnyWord(activeMed, rule.drugB);
+        matchesKeywords(rxNorm, rxTokens, rxTokenSet, rule.drugA) &&
+        matchesKeywords(medNorm, medTokens, medTokenSet, rule.drugB);
       const matchB =
-        containsAnyWord(proposedPrescription, rule.drugB) &&
-        containsAnyWord(activeMed, rule.drugA);
+        matchesKeywords(rxNorm, rxTokens, rxTokenSet, rule.drugB) &&
+        matchesKeywords(medNorm, medTokens, medTokenSet, rule.drugA);
 
       if (matchA || matchB) {
-        conflicts.push({
-          id: `interaction-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-          type: 'drug_interaction',
-          severity: rule.severity,
-          drug: proposedPrescription,
-          conflictingWith: activeMed,
-          title: rule.title,
-          description: rule.description,
-          recommendation: rule.recommendation,
-        });
+        pushUnique(
+          {
+            type: 'drug_interaction',
+            severity: rule.severity,
+            drug: proposedPrescription,
+            conflictingWith: activeMed,
+            title: rule.title,
+            description: rule.description,
+            recommendation: rule.recommendation,
+          },
+          `interaction:${rule.title}:${medNorm}`,
+        );
       }
     }
   }
@@ -216,9 +468,56 @@ export async function checkMedicationInteractions(params: {
   );
   const hasAllergyConflicts = conflicts.some((c) => c.type === 'allergy_conflict');
 
+  // Supplement the clinician-reviewed local rules with RxNorm's public
+  // interaction API. If it is unavailable, the deterministic local checks above
+  // remain usable and the prescribing flow does not silently fail.
+  try {
+    const proposed = params.proposedPrescription.split(/[,;\n]/).map((item) => item.trim()).filter(Boolean);
+    const active = activeMedications.filter(Boolean);
+    const terms = [...new Set([...proposed, ...active])];
+    const rxCuis = await Promise.all(terms.map(async (term) => {
+      const response = await fetch(`https://rxnav.nlm.nih.gov/REST/rxcui.json?name=${encodeURIComponent(term)}&search=2`);
+      if (!response.ok) return null;
+      const data = await response.json() as { idGroup?: { rxnormId?: string[] } };
+      return data.idGroup?.rxnormId?.[0] ?? null;
+    }));
+    const proposedIds = new Set(rxCuis.slice(0, proposed.length).filter((id): id is string => Boolean(id)));
+    const activeIds = rxCuis.slice(proposed.length).filter((id): id is string => Boolean(id));
+    for (const proposedId of proposedIds) {
+      const response = await fetch(`https://rxnav.nlm.nih.gov/REST/interaction/interaction.json?rxcui=${encodeURIComponent(proposedId)}`);
+      if (!response.ok) continue;
+      const data = await response.json() as { interactionTypeGroup?: Array<{ interactionType?: Array<{ interactionPair?: Array<{ interactionConcept?: Array<{ minConceptItem?: { rxcui?: string; name?: string } }>; description?: string }> }> }> };
+      for (const group of data.interactionTypeGroup ?? []) for (const type of group.interactionType ?? []) for (const pair of type.interactionPair ?? []) {
+        const concepts = pair.interactionConcept ?? [];
+        const other = concepts.find((concept) => activeIds.includes(concept.minConceptItem?.rxcui ?? ''));
+        if (!other) continue;
+        const detail = pair.description ?? 'RxNorm reports a potential drug interaction.';
+        const severity: MedicationConflict['severity'] = /contraindicat|avoid|life.threaten|serious/i.test(detail) ? 'severe' : /increase|decrease|monitor|risk/i.test(detail) ? 'moderate' : 'minor';
+        conflicts.push({ id: `rxnorm-${proposedId}-${other.minConceptItem?.rxcui ?? ''}`, type: 'drug_interaction', severity, drug: concepts[0]?.minConceptItem?.name ?? proposed[0]!, conflictingWith: other.minConceptItem?.name ?? 'current medication', title: `RxNorm interaction (${severity})`, description: detail, recommendation: 'Review the interaction and consult current prescribing guidance.' });
+      }
+    }
+
+    // openFDA labeling carries clinician-facing interaction text. Use it as a
+    // second source when the label names one of the patient's current drugs.
+    for (const proposedDrug of proposed) {
+      const response = await fetch(`https://api.fda.gov/drug/label.json?search=${encodeURIComponent(`openfda.generic_name:"${proposedDrug.split(/\s+/)[0]}"`)}&limit=1`);
+      if (!response.ok) continue;
+      const data = await response.json() as { results?: Array<{ drug_interactions?: string[]; boxed_warning?: string[] }> };
+      const labelText = [...(data.results?.[0]?.drug_interactions ?? []), ...(data.results?.[0]?.boxed_warning ?? [])].join(' ');
+      for (const activeDrug of active) {
+        if (!labelText.toLowerCase().includes(active.split(/\s+/)[0]!.toLowerCase())) continue;
+        const major = /contraindicat|avoid concomitant|life.threaten/i.test(labelText);
+        conflicts.push({ id: `openfda-${proposedDrug}-${activeDrug}`, type: 'drug_interaction', severity: major ? 'severe' : 'moderate', drug: proposedDrug, conflictingWith: activeDrug, title: `FDA label interaction (${major ? 'major' : 'moderate'})`, description: labelText.slice(0, 500), recommendation: 'Review the official product labeling and current prescribing guidance.' });
+      }
+    }
+  } catch {
+    // RxNorm is an advisory supplement; local checks above are still returned.
+  }
+
+  const hasMajor = conflicts.some((c) => c.severity === 'severe' && c.type === 'drug_interaction');
   return {
     hasConflicts: conflicts.length > 0,
-    hasSevereContraindications,
+    hasSevereContraindications: hasSevereContraindications || hasMajor,
     hasAllergyConflicts,
     conflicts,
   };

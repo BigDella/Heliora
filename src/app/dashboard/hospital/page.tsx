@@ -29,9 +29,10 @@ import {
 import { KpiSkeleton } from '@/components/ui/KpiSkeleton';
 import { useWalletStore } from '@/store/useWalletStore';
 import ProtectedRoute from '@/components/auth/ProtectedRoute';
-import NoShowDisputes from '@/components/disputes/NoShowDisputes';
+import DisputeResolutionPanel from '@/components/disputes/DisputeResolutionPanel';
 import AuditTrailVerifier from '@/components/audit/AuditTrailVerifier';
 import MultisigStaging from '@/components/wallet/MultisigStaging';
+import BedOccupancyTracker from '@/components/hospital/BedOccupancyTracker';
 import {
   fetchHospitalMetrics,
   fetchStaff,
@@ -40,6 +41,11 @@ import {
   bulkUpdateStaff,
 } from '@/services/api.service';
 import type { HospitalMetrics, StaffMember, PatientAdmission, ComplianceReport } from '@/types';
+import dynamic from 'next/dynamic';
+
+const PublicHealthExport = dynamic(() => import('@/components/hospital/PublicHealthExport'), { ssr: false });
+const StaffOnboarding = dynamic(() => import('@/components/hospital/StaffOnboarding'), { ssr: false });
+const DepartmentPermissions = dynamic(() => import('@/components/hospital/DepartmentPermissions'), { ssr: false });
 
 /* ─── Sparkline ─────────────────────────────────────────────────── */
 function Sparkline({ values, color }: { values: number[]; color: string }) {
@@ -152,7 +158,7 @@ function HospitalDashboardContent() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkLoading, setBulkLoading] = useState(false);
   const [activeTab, setActiveTab] = useState<
-    'staff' | 'admissions' | 'compliance' | 'disputes' | 'audit' | 'multisig'
+    'staff' | 'admissions' | 'compliance' | 'permissions' | 'disputes' | 'audit' | 'multisig'
   >('staff');
 
   // A shared multisig deep link (?xdr=) opens straight on the signing tab.
@@ -307,6 +313,7 @@ function HospitalDashboardContent() {
               {publicKey ? `${publicKey.slice(0, 6)}...${publicKey.slice(-4)}` : '···'}
             </span>
           </div>
+          <PublicHealthExport rows={admissions as unknown as Record<string, unknown>[]} firstAdmin={publicKey} />
         </div>
         <div className="flex items-center gap-2.5">
           <button
@@ -323,6 +330,8 @@ function HospitalDashboardContent() {
           </button>
         </div>
       </div>
+
+      <StaffOnboarding />
 
       {/* ── Analytics cards ──────────────────────────────────── */}
       {loadingMetrics ? (
@@ -386,6 +395,9 @@ function HospitalDashboardContent() {
         </div>
       )}
 
+      {/* ── Bed occupancy & ER capacity tracker (#324) ───────── */}
+      <BedOccupancyTracker />
+
       {/* ── Tab navigation ───────────────────────────────────── */}
       <div
         className="flex gap-1 mb-5 p-1 rounded-[10px] w-fit"
@@ -396,6 +408,7 @@ function HospitalDashboardContent() {
             { key: 'staff', label: 'Staff Management' },
             { key: 'admissions', label: 'Admissions' },
             { key: 'compliance', label: 'Compliance' },
+            { key: 'permissions', label: 'Permissions' },
             { key: 'disputes', label: 'Disputes' },
             { key: 'audit', label: 'Audit Trail' },
             { key: 'multisig', label: 'Multisig' },
@@ -887,9 +900,16 @@ function HospitalDashboardContent() {
       )}
 
       {/* ══════════════════════════════════════════════════════════
+          Department permissions tab
+          ══════════════════════════════════════════════════════════ */}
+      {activeTab === 'permissions' && <DepartmentPermissions staff={staff} />}
+
+      {/* ══════════════════════════════════════════════════════════
           Disputes tab — missed telemedicine consultations
           ══════════════════════════════════════════════════════════ */}
-      {activeTab === 'disputes' && publicKey && <NoShowDisputes hospitalAddress={publicKey} />}
+      {activeTab === 'disputes' && publicKey && (
+        <DisputeResolutionPanel hospitalAddress={publicKey} />
+      )}
 
       {/* ══════════════════════════════════════════════════════════
           Audit Trail tab — Merkle inclusion proofs anchored to Stellar

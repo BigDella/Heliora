@@ -52,6 +52,10 @@ export interface Doctor {
   name: string;
   specialty: string;
   address: string;
+  /** Optional IANA timezone for appointment display. */
+  timezone?: string;
+  /** P-256 public key used to encrypt referral bundles for this specialist. */
+  referralPublicKey?: JsonWebKey;
 }
 
 export interface TimeSlot {
@@ -113,11 +117,54 @@ export interface IntakeQuestion {
   placeholder?: string;
 }
 
-export type EligibilityKind = 'age18' | 'insurance';
-
+export type EligibilityKind = 'age18' | 'insurance' | 'vaccination';
 
 export interface EligibilityProofToken {
   kind: EligibilityKind;
+  proof: unknown;
+  publicSignals: string[];
+  nullifier?: string;
+  protocol?: 'groth16' | 'plonk';
+}
+
+/**
+ * Proof of patient residency in an authorized state/region jurisdiction (#220).
+ * Public signals are `[authorizedRoot, residencyCommitment]`; the exact ZIP code stays private.
+ */
+export interface GeoResidencyProofToken {
+  kind: 'geoResidency';
+  proof: unknown;
+  publicSignals: string[];
+  protocol?: 'groth16' | 'plonk';
+}
+
+/**
+ * Proof that a policy's spend meets its deductible.
+ * Public signals are `[deductible, commitment]`; the spend stays private.
+ */
+export interface DeductibleProofToken {
+  kind: 'deductible';
+  proof: unknown;
+  publicSignals: string[];
+}
+
+/**
+ * Proof of current medical-board certification in a subspecialty.
+ * Public signals are `[specialtyCode, currentDate, issuerAx, issuerAy]`;
+ * the state license ID stays private.
+ */
+export interface ClinicianCredentialProofToken {
+  kind: 'clinicianCredential';
+  proof: unknown;
+  publicSignals: string[];
+}
+
+/**
+ * Proof that household income is within 200% of the poverty guideline.
+ * Public signals are `[subsidizedTier, guidelineBase, guidelinePerPerson, commitment]`.
+ */
+export interface FinancialHardshipProofToken {
+  kind: 'financialHardship';
   proof: unknown;
   publicSignals: string[];
 }
@@ -247,6 +294,7 @@ export interface BulkImportResponse {
 export interface EligibilityCommitments {
   age18?: string;
   insurance?: string;
+  vaccination?: string;
 }
 
 /** Normalised pinning state reported by the backend for a record ciphertext. */
@@ -381,8 +429,12 @@ export interface AppointmentAttendance {
   /** Daily meeting-token `user_id` (UUID, max 36 chars) issued to the patient. */
   patientUserId: string;
   participants: DailyParticipant[];
+  /** Escrow identifier attached by the dispute service when available. */
+  escrowId?: string;
   /** Set once the arbitration contract has refunded the patient. */
   refundTxHash?: string;
+  /** Set once an arbitrator has resolved this escrow. */
+  resolutionTxHash?: string;
 }
 
 export type AttendanceVerdict = 'PENDING' | 'DOCTOR_NO_SHOW' | 'PATIENT_NO_SHOW' | 'ATTENDED';
@@ -464,3 +516,323 @@ export interface StepAwayContact {
   target: string;
 }
 
+
+
+/* ─── Insurance policy claim tracker & smart contract auto-reimbursement (#164) ─── */
+
+export type ClaimStatus = 'Submitted' | 'In Review' | 'Approved' | 'Disbursed';
+
+export interface InsurancePolicyRecord {
+  policyNumber: string;
+  providerName: string;
+  planType: string;
+  subscriberId: string;
+  groupNumber: string;
+  coveragePercent: number;
+  copayAmountUsd: number;
+  deductibleRemainingUsd: number;
+  status: 'ACTIVE' | 'EXPIRED' | 'PENDING_VERIFICATION';
+  smartContractVerifierAddress: string;
+}
+
+export interface ClaimExpenseItem {
+  code: string;
+  description: string;
+  grossAmount: number;
+  insuranceCoveredAmount: number;
+  patientCopayAmount: number;
+}
+
+export interface InsuranceClaimRecord {
+  claimId: string;
+  appointmentId: string;
+  receiptNumber: string;
+  serviceDate: string;
+  submittedAt: string;
+  providerName: string;
+  facilityName: string;
+  policyNumber: string;
+  status: ClaimStatus;
+  statusTimestamp: string;
+  items: ClaimExpenseItem[];
+  totalGrossAmount: number;
+  totalCoveredAmount: number;
+  totalCopayAmount: number;
+  reimbursementTx?: {
+    txHash: string;
+    tokenSymbol: string;
+    amount: number;
+    payoutTimestamp: string;
+    settledOnChain: boolean;
+  };
+}
+
+/* ─── Admin role verification queue (#145) ───────────────────────── */
+
+export type VerifiableRole = 'DOCTOR' | 'HOSPITAL';
+
+export interface CredentialDocument {
+  id: string;
+  fileName: string;
+  /** Credential category, e.g. medical board certificate or hospital registration. */
+  kind: 'medical_license' | 'board_certificate' | 'hospital_registration' | 'identity' | 'other';
+  mimeType: string;
+  sizeBytes: number;
+  uploadedAt: string;
+}
+
+export interface RoleVerificationApplication {
+  id: string;
+  applicantAddress: string;
+  displayName: string;
+  email: string;
+  requestedRole: VerifiableRole;
+  submittedAt: string;
+  licenseNumber?: string;
+  issuingAuthority?: string;
+  jurisdiction?: string;
+  licenseExpiresAt?: string;
+  specialty?: string;
+  organization?: string;
+  documents: CredentialDocument[];
+}
+
+export type RejectionReasonCode =
+  | 'LICENSE_UNVERIFIABLE'
+  | 'LICENSE_EXPIRED'
+  | 'DOCUMENT_ILLEGIBLE'
+  | 'NAME_MISMATCH'
+  | 'JURISDICTION_UNSUPPORTED'
+  | 'INCOMPLETE_SUBMISSION'
+  | 'SUSPECTED_FRAUD'
+  | 'OTHER';
+
+export type RoleVerificationDecisionPayload =
+  | { decision: 'approved'; grantTxHash: string; reviewerAddress: string }
+  | {
+      decision: 'rejected';
+      reasonCode: RejectionReasonCode;
+      note?: string;
+      reviewerAddress: string;
+    };
+
+export interface NotificationDispatch {
+  channel: 'email';
+  status: 'queued' | 'sent' | 'failed';
+  dispatchedAt?: string;
+  error?: string;
+}
+
+export interface RoleVerificationDecisionResult {
+  applicationId: string;
+  decision: 'approved' | 'rejected';
+  decidedAt: string;
+  notification: NotificationDispatch;
+}
+
+/* ─── Doctor schedule templates (#143) ───────────────────────────── */
+
+/** 0 = Monday … 6 = Sunday. */
+export type Weekday = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+
+/** A recurring working-hours block, in minutes after local midnight. */
+export interface WeeklyHoursBlock {
+  id: string;
+  day: Weekday;
+  startMinute: number;
+  endMinute: number;
+}
+
+export interface ScheduleTemplate {
+  id: string;
+  name: string;
+  slotMinutes: number;
+  blocks: WeeklyHoursBlock[];
+}
+
+export type DateOverrideKind = 'holiday' | 'conference' | 'custom';
+
+export interface DateOverride {
+  /** Local calendar date, `YYYY-MM-DD`. */
+  date: string;
+  kind: DateOverrideKind;
+  label: string;
+  /** Replacement hours for `custom`; ignored for `holiday`/`conference` (day off). */
+  blocks?: Array<Pick<WeeklyHoursBlock, 'startMinute' | 'endMinute'>>;
+}
+
+export interface DoctorScheduleSettings {
+  templates: ScheduleTemplate[];
+  activeTemplateId: string | null;
+  overrides: DateOverride[];
+  /** Optimistic-concurrency version from the backend. */
+  version?: number;
+}
+
+export interface SlotConflict {
+  slotId: string;
+  datetime: string;
+  reason: 'overlaps_existing_slot' | 'overlaps_booked_appointment' | 'in_past' | string;
+}
+
+export interface BulkSlotPublishResult {
+  published: number;
+  slots: TimeSlot[];
+  batchId: string;
+}
+
+/* ─── Soroban Contract Error Decoding (#191) ─────────────────────── */
+
+export enum SorobanContractErrorCode {
+  UnauthorizedDoctor = 1001,
+  ExpiredLicense = 1002,
+  DoctorNotRegistered = 1003,
+  RecordNotFound = 1004,
+  AccessDenied = 1005,
+  InvalidRole = 1006,
+  ConsentRequired = 1007,
+  AppointmentNotFound = 1008,
+  InvalidEscrowState = 1009,
+  DisputeAlreadyActive = 1010,
+  SlotUnavailable = 1011,
+  InsufficientPermissions = 1012,
+}
+
+export type SorobanContractErrorName = keyof typeof SorobanContractErrorCode;
+
+export interface DecodedContractError {
+  code: number;
+  name: SorobanContractErrorName | string;
+  message: string;
+  rawError?: string;
+  contractId?: string;
+}
+
+/* ─── HL7 FHIR R4 Patient Interoperability (#274) ────────────────── */
+
+export interface FHIRIdentifier {
+  use?: 'usual' | 'official' | 'temp' | 'secondary' | 'old';
+  system?: string;
+  value?: string;
+  type?: {
+    coding?: Array<{ system?: string; code?: string; display?: string }>;
+    text?: string;
+  };
+}
+
+export interface FHIRHumanName {
+  use?: 'usual' | 'official' | 'temp' | 'nickname' | 'anonymous' | 'old' | 'maiden';
+  text?: string;
+  family?: string;
+  given?: string[];
+  prefix?: string[];
+  suffix?: string[];
+}
+
+export interface FHIRContactPoint {
+  system?: 'phone' | 'fax' | 'email' | 'pager' | 'url' | 'sms' | 'other';
+  value?: string;
+  use?: 'home' | 'work' | 'temp' | 'old' | 'mobile';
+  rank?: number;
+}
+
+export interface FHIRAddress {
+  use?: 'home' | 'work' | 'temp' | 'old' | 'billing';
+  type?: 'postal' | 'physical' | 'both';
+  text?: string;
+  line?: string[];
+  city?: string;
+  district?: string;
+  state?: string;
+  postalCode?: string;
+  country?: string;
+}
+
+export interface FHIRPatient {
+  resourceType: 'Patient';
+  id?: string;
+  active?: boolean;
+  identifier?: FHIRIdentifier[];
+  name?: FHIRHumanName[];
+  telecom?: FHIRContactPoint[];
+  gender?: 'male' | 'female' | 'other' | 'unknown';
+  birthDate?: string;
+  deceasedBoolean?: boolean;
+  deceasedDateTime?: string;
+  address?: FHIRAddress[];
+  maritalStatus?: {
+    coding?: Array<{ system?: string; code: string; display?: string }>;
+    text?: string;
+  };
+  communication?: Array<{
+    language: {
+      coding?: Array<{ system?: string; code: string; display?: string }>;
+      text?: string;
+    };
+    preferred?: boolean;
+  }>;
+  [key: string]: unknown;
+}
+
+export interface HelioraPatientAddress {
+  line?: string[];
+  city?: string;
+  state?: string;
+  postalCode?: string;
+  country?: string;
+}
+
+export interface HelioraPatient {
+  id: string;
+  walletAddress?: string;
+  firstName: string;
+  lastName: string;
+  fullName?: string;
+  birthDate?: string;
+  gender?: 'male' | 'female' | 'other' | 'unknown';
+  active?: boolean;
+  phone?: string;
+  email?: string;
+  address?: HelioraPatientAddress;
+  maritalStatus?: string;
+  preferredLanguage?: string;
+}
+
+
+/* ── Video Call Transcription & Clinical Notes (#64) ───────────────── */
+
+export interface TranscriptionConsentState {
+  doctorConsented: boolean;
+  patientConsented: boolean;
+  isMutualConsent: boolean;
+  timestamp?: number | undefined;
+}
+
+export interface TranscriptSegment {
+  id: string;
+  speaker: 'doctor' | 'patient';
+  text: string;
+  isFinal: boolean;
+  timestamp: number;
+}
+
+export interface ClinicalDraftNote {
+  appointmentId: string;
+  patientAddress: string;
+  generatedAt: string;
+  diagnosis: string;
+  notes: string;
+  prescription: string;
+  rawTranscripts: TranscriptSegment[];
+}
+
+/* ── WebRTC Automated Reconnection & State Recovery (#66) ─────────── */
+
+export type ReconnectionState = 'connected' | 'reconnecting' | 'failed';
+
+export interface ReconnectionStatus {
+  state: ReconnectionState;
+  remainingSeconds: number;
+  attemptCount: number;
+  message?: string | undefined;
+}

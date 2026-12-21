@@ -1,21 +1,54 @@
 'use client';
 
 import { useState, useRef, useCallback, useEffect } from 'react';
+import { CheckCircle2, Mic, PhoneOff } from 'lucide-react';
 import PictureInPictureVideo from './PictureInPictureVideo';
 import MedicalRecordPanel from './MedicalRecordPanel';
 import EncounterNotes from './EncounterNotes';
 import ScreenShare from './ScreenShare';
 import AnnotationCanvas from './AnnotationCanvas';
 import EncryptedChat from './EncryptedChat';
+import ReconnectionOverlay from './ReconnectionOverlay';
+import LiveSubtitles from './LiveSubtitles';
+import TranscriptionConsentModal from './TranscriptionConsentModal';
+import ConsultationToolbar from './ConsultationToolbar';
+import VideoSettingsModal, { describeBackgroundEffect } from './VideoSettingsModal';
+import RemoteAudio from './RemoteAudio';
+import FeedbackNotice from './FeedbackNotice';
+import EmergencyDispatchModal from './EmergencyDispatchModal';
+import { setupAutomatedReconnection, type ReconnectionManager } from '@/lib/video';
+import {
+  getSpeechRecognitionConstructor,
+  summarizeClinicalEncounter,
+  type ISpeechRecognition,
+  type ISpeechRecognitionEvent,
+} from '@/lib/transcription';
+import { useConsultationMedia } from '@/hooks/useConsultationMedia';
+import { useAudioOutput, useFeedbackSuppression } from '@/hooks/useCallAudio';
+import { useAuthStore } from '@/store/authStore';
+import type {
+  TranscriptSegment,
+  TranscriptionConsentState,
+  ReconnectionStatus,
+  ClinicalDraftNote,
+} from '@/types';
+import { Mic, PhoneOff, CheckCircle2, Siren } from 'lucide-react';
 
 interface Props {
   appointmentId: string;
   patientAddress: string;
   videoRoomUrl: string;
   doctorName: string;
+  /**
+   * Local camera/microphone stream. When provided, audio runs through the
+   * noise cancellation graph (#256) and video through background effects (#255).
+   */
+  localStream?: MediaStream | null;
+  /** Call peer connection. When provided, adaptive bitrate control runs (#254). */
+  peerConnection?: RTCPeerConnection | null;
 }
 
-type Tab = 'records' | 'notes' | 'chat';
+type Tab = 'records' | 'notes' | 'chat' | 'vitals';
 
 const MIN_RATIO = 0.25;
 const MAX_RATIO = 0.75;
@@ -25,10 +58,18 @@ export default function ConsultationView({
   patientAddress,
   videoRoomUrl,
   doctorName,
+  localStream = null,
+  peerConnection = null,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const screenVideoRef = useRef<HTMLVideoElement>(null);
   const isDragging = useRef(false);
+  const callStartedAtRef = useRef<number | null>(null);
+
+  // Start the visit clock once the consultation is on screen (#271).
+  useEffect(() => {
+    callStartedAtRef.current = Date.now();
+  }, []);
 
   const [splitRatio, setSplitRatio] = useState(0.5);
   const [isVideoMinimized, setIsVideoMinimized] = useState(false);
@@ -40,6 +81,21 @@ export default function ConsultationView({
     height: 450,
   });
 
+  /* ── Media processing: ABR (#254), backdrops (#255), noise cancel (#256) ── */
+  const media = useConsultationMedia({ localStream, peerConnection });
+  const [showVideoSettings, setShowVideoSettings] = useState(false);
+  const outgoingStream = media.outgoingStream;
+
+  /* ── Speaker selection (#267) & acoustic feedback ducking (#269) ── */
+  const audioOutput = useAudioOutput();
+  const localMicTrack = localStream?.getAudioTracks()[0] ?? null;
+  const feedback = useFeedbackSuppression(localMicTrack);
+
+  /* ── In-call emergency dispatch (#268) ─────────────────────────── */
+  const walletAddress = useAuthStore((state) => state.walletAddress);
+  const userRole = useAuthStore((state) => state.role);
+  const [showEmergency, setShowEmergency] = useState(false);
+
   /* ── Automated Reconnection & State Recovery (#66) ────────────────── */
   const [reconnectionStatus, setReconnectionStatus] = useState<ReconnectionStatus>({
     state: 'connected',
@@ -47,9 +103,13 @@ export default function ConsultationView({
     attemptCount: 0,
   });
   const reconnectionManagerRef = useRef<ReconnectionManager | null>(null);
+  const [isAudioOnly, setIsAudioOnly] = useState(false);
+  const [isPiPAvailable, setIsPiPAvailable] = useState(false);
+  const [isNativePiPActive, setIsNativePiPActive] = useState(false);
 
   useEffect(() => {
     const manager = setupAutomatedReconnection({
+      peerConnection,
       timeoutMs: 30_000,
       onStatusChange: (status) => {
         setReconnectionStatus(status);
@@ -65,14 +125,14 @@ export default function ConsultationView({
       onTimeout: () => {
         console.warn('Consultation reconnection timed out after 30 seconds.');
       },
-      getLocalMediaStream: () => screenStream,
+      getLocalMediaStream: () => outgoingStream ?? screenStream,
     });
 
     reconnectionManagerRef.current = manager;
     return () => {
       manager.cleanup();
     };
-  }, [screenStream]);
+  }, [screenStream, outgoingStream, peerConnection]);
 
   /* ── Audio Transcription & Mutual Consent (#64) ──────────────────── */
   const [consentState, setConsentState] = useState<TranscriptionConsentState>({
@@ -258,14 +318,17 @@ export default function ConsultationView({
     );
     setDraftNote(note);
     setActiveTab('notes');
-  }, [appointmentId, patientAddress, transcripts, doctorName]);
+
+    onCallEnded?.({
+      durationMs: callStartedAtRef.current === null ? 0 : Date.now() - callStartedAtRef.current,
+      draft: note,
+    });
+  }, [appointmentId, patientAddress, transcripts, doctorName, onCallEnded]);
 
   /* ── Existing Screen Share & Divider Logic ───────────────────────── */
-  useEffect(() => {
-    if (screenVideoRef.current && screenStream) {
-      screenVideoRef.current.srcObject = screenStream;
-    }
-  }, [screenStream]);
+  const handleScreenVideoElement = useCallback((_tileId: string, element: HTMLVideoElement | null) => {
+    screenVideoRef.current = element;
+  }, []);
 
   const handleDividerDown = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -308,6 +371,39 @@ export default function ConsultationView({
     return () => observer.disconnect();
   }, [splitRatio]);
 
+  /* ── Native Picture-in-Picture for the shared screen (#265) ───────── */
+  useEffect(() => {
+    setIsPiPAvailable(isPictureInPictureAvailable(document));
+  }, []);
+
+  useEffect(() => {
+    const video = screenVideoRef.current;
+    if (!video || !screenStream) return;
+
+    const onEnter = () => setIsNativePiPActive(true);
+    const onLeave = () => setIsNativePiPActive(false);
+    video.addEventListener('enterpictureinpicture', onEnter);
+    video.addEventListener('leavepictureinpicture', onLeave);
+    return () => {
+      video.removeEventListener('enterpictureinpicture', onEnter);
+      video.removeEventListener('leavepictureinpicture', onLeave);
+      // The element may be gone, so the browser may not fire leavepictureinpicture.
+      setIsNativePiPActive(false);
+    };
+  }, [screenStream, isVideoMinimized]);
+
+  async function handleTogglePiP() {
+    const video = screenVideoRef.current;
+    if (!video) return;
+
+    try {
+      setIsNativePiPActive(await toggleVideoPictureInPicture(video, document));
+    } catch (err) {
+      console.warn('Picture-in-Picture request failed:', err);
+      setIsNativePiPActive(false);
+    }
+  }
+
   function handleScreenStart(stream: MediaStream) {
     setScreenStream(stream);
   }
@@ -316,6 +412,42 @@ export default function ConsultationView({
     setScreenStream(null);
     setIsAnnotating(false);
   }
+
+  // One AES-GCM key per consultation, held in memory only.
+  useEffect(() => {
+    let cancelled = false;
+    createEncounterKey()
+      .then((key) => {
+        if (!cancelled) setEncounterKey(key);
+      })
+      .catch((err) => console.warn('Encounter key could not be created:', err));
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Capture notices reach other open views of this consultation.
+  useEffect(() => {
+    const channel = createSnapshotChannel(appointmentId, () => {
+      setCaptureNotice('A snapshot of this consultation was captured.');
+    });
+    snapshotChannelRef.current = channel;
+    return () => {
+      channel.close();
+      snapshotChannelRef.current = null;
+    };
+  }, [appointmentId]);
+
+  const handleSnapshotCaptured = useCallback((record: EncryptedSnapshotRecord) => {
+    setSnapshots((prev) => [...prev, record]);
+    snapshotChannelRef.current?.announce(record.capturedAt);
+    playCaptureChime();
+    setCaptureNotice('Snapshot captured. A capture notice was shared with this consultation.');
+  }, []);
+
+  const dismissCaptureNotice = useCallback(() => setCaptureNotice(null), []);
+
+  const getSnapshotSource = useCallback(() => screenVideoRef.current, []);
 
   function handleSaveSnapshot(blob: Blob) {
     const url = URL.createObjectURL(blob);
@@ -330,7 +462,7 @@ export default function ConsultationView({
   const rightWidth = isVideoMinimized ? '100%' : `${(1 - splitRatio) * 100}%`;
 
   return (
-    <div className="flex flex-col h-screen bg-surface-card">
+    <div className="relative flex flex-col h-screen bg-surface-card">
       {/* Consultation Toolbar */}
       <div className="flex items-center gap-2.5 px-4 py-2 border-b border-border bg-surface-card shrink-0">
         <h2 className="text-sm font-semibold text-text-1 mr-auto flex items-center gap-2">
@@ -376,6 +508,15 @@ export default function ConsultationView({
           )}
         </button>
 
+        <ConsultationToolbar
+          noiseCancellationEnabled={media.noiseCancellationEnabled}
+          noiseCancellationAvailable={media.noiseCancellationAvailable}
+          onToggleNoiseCancellation={media.toggleNoiseCancellation}
+          onOpenVideoSettings={() => setShowVideoSettings(true)}
+          backgroundEffectLabel={describeBackgroundEffect(media.backgroundSettings)}
+          connectionSample={media.connectionSample}
+        />
+
         {/* Video Controls */}
         <button
           type="button"
@@ -405,6 +546,16 @@ export default function ConsultationView({
           </button>
         )}
 
+        {screenStream && (
+          <button
+            type="button"
+            onClick={() => setShowSnapshot(true)}
+            className="rounded-md border border-border px-3 py-1.5 text-xs font-medium text-text-1 hover:bg-surface-hover transition-colors"
+          >
+            Snapshot
+          </button>
+        )}
+
         {/* End Consultation Button */}
         <button
           type="button"
@@ -428,12 +579,9 @@ export default function ConsultationView({
             >
               {screenStream ? (
                 <div className="relative w-full h-full">
-                  <video
-                    ref={screenVideoRef}
-                    autoPlay
-                    playsInline
-                    muted
-                    className="w-full h-full object-contain bg-black"
+                  <VideoGrid
+                    tiles={[{ id: 'screen', label: 'Shared screen', stream: screenStream, muted: true }]}
+                    onVideoElement={handleScreenVideoElement}
                   />
                   {isAnnotating && (
                     <AnnotationCanvas
@@ -452,6 +600,11 @@ export default function ConsultationView({
                 />
               )}
 
+              {/* Acoustic feedback notice; playback ducked by 20 dB (#269) */}
+              {feedback.ducked && (
+                <FeedbackNotice frequencyHz={feedback.frequencyHz} onDismiss={feedback.dismiss} />
+              )}
+
               {/* Real-time Subtitles Across Lower Third of Video (#64) */}
               <LiveSubtitles
                 activeSegment={activeSegment}
@@ -459,10 +612,33 @@ export default function ConsultationView({
                 isTranscribing={isTranscribing}
               />
 
-              {/* Automated Reconnection Overlay with 30s Timeout (#66) */}
+              {/* Audio-only mode keeps the call's audio running behind this card (#270) */}
+              {isAudioOnly && !screenStream && (
+                <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-surface-card p-6 text-center">
+                  <Mic className="w-6 h-6 text-green" />
+                  <p className="text-sm font-semibold text-text-1">Audio-only mode</p>
+                  <p className="text-xs text-text-3 max-w-xs">
+                    The call continues with sound. Turn off your camera in the call controls to stop
+                    sending video.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setIsAudioOnly(false)}
+                    className="rounded-md border border-border px-3 py-1.5 text-xs font-medium text-text-1 hover:bg-surface-hover transition-colors"
+                  >
+                    Show video
+                  </button>
+                </div>
+              )}
+
+              {/* Automated Reconnection Overlay with 30s countdown (#66, #270) */}
               <ReconnectionOverlay
                 status={reconnectionStatus}
                 onRetry={() => reconnectionManagerRef.current?.retry()}
+                onSwitchToAudioOnly={() => {
+                  setIsAudioOnly(true);
+                  setReconnectionStatus((prev) => ({ ...prev, state: 'connected' }));
+                }}
                 onDismiss={() => {
                   setReconnectionStatus((prev) => ({ ...prev, state: 'connected' }));
                 }}
@@ -482,7 +658,7 @@ export default function ConsultationView({
           style={{ width: rightWidth }}
         >
           <div className="flex border-b border-border shrink-0">
-            {(['records', 'notes', 'chat'] as Tab[]).map((tab) => (
+            {(['records', 'notes', 'chat', 'vitals'] as Tab[]).map((tab) => (
               <button
                 key={tab}
                 onClick={() => setActiveTab(tab)}
@@ -492,7 +668,13 @@ export default function ConsultationView({
                     : 'text-text-3 hover:text-text-1'
                 }`}
               >
-                {tab === 'records' ? 'Medical Records' : tab === 'notes' ? 'Encounter Notes' : 'Secure Chat'}
+                {tab === 'records'
+                  ? 'Medical Records'
+                  : tab === 'notes'
+                    ? 'Encounter Notes'
+                    : tab === 'chat'
+                      ? 'Secure Chat'
+                      : 'Vitals'}
               </button>
             ))}
           </div>
@@ -508,6 +690,7 @@ export default function ConsultationView({
               />
             )}
             {activeTab === 'chat' && <EncryptedChat appointmentId={appointmentId} />}
+            {activeTab === 'vitals' && <VitalsPanel />}
           </div>
         </div>
       </div>
@@ -526,6 +709,36 @@ export default function ConsultationView({
             isTranscribing={isTranscribing}
           />
         </div>
+      )}
+
+      {/* Background blur / clinical backdrop settings (#255) */}
+      {showVideoSettings && (
+        <VideoSettingsModal
+          settings={media.backgroundSettings}
+          onChange={media.setBackgroundSettings}
+          onClose={() => setShowVideoSettings(false)}
+          previewStream={media.previewStream}
+          stats={media.backgroundStats}
+          audioOutput={audioOutput}
+        />
+      )}
+
+      {/* Remote participant audio: routed to the chosen speaker, ducked on feedback */}
+      <RemoteAudio
+        peerConnection={peerConnection}
+        gain={feedback.gain}
+        registerElement={audioOutput.registerElement}
+        unregisterElement={audioOutput.unregisterElement}
+      />
+
+      {showEmergency && (
+        <EmergencyDispatchModal
+          appointmentId={appointmentId}
+          patientAddress={patientAddress}
+          initiatorAddress={walletAddress}
+          initiatorRole={userRole === 'PATIENT' ? 'PATIENT' : 'DOCTOR'}
+          onClose={() => setShowEmergency(false)}
+        />
       )}
 
       {/* Mutual Consent Modal (#64) */}
